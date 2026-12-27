@@ -1,0 +1,113 @@
+{
+  "camera": {
+    "index": 0,
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "mirror": true,
+    "read_timeout_sec": 2.0
+  },
+  "hand_detector": {
+    "max_num_hands": 1,
+    "min_detection_confidence": 0.7,
+    "min_tracking_confidence": 0.7,
+    "model_complexity": 1,
+    "model_asset_path": "models/hand_landmarker.task",
+    "model_asset_url": "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+  },
+  "features": {
+    "pinch_threshold": 0.35,
+    "swipe_history_size": 8,
+    "swipe_min_distance": 0.18,
+    "swipe_min_speed": 0.025
+  },
+  "gesture_engine": {
+    "ml_confidence_threshold": 0.65,
+    "model_path": "ml/gesture_model.pkl"
+  },
+  "stabilizer": {
+    "hold_frames": 6,
+    "history_size": 8,
+    "cooldown_sec": 1.0,
+    "mode_switch_hold_sec": 1.0,
+    "safety_lock_hold_sec": 1.5,
+    "presentation_hold_sec": 1.5
+  },
+  "mouse": {
+    "active_box": {
+      "x_min": 0.15,
+      "y_min": 0.15,
+      "x_max": 0.85,
+      "y_max": 0.85
+    },
+    "sensitivity": 1.0,
+    "smoothing_alpha": 0.35,
+    "scroll_speed": 40,
+    "click_threshold": 0.35,
+    "failsafe": true
+  },
+  "media": {
+    "volume_pinch_min": 0.15,
+    "volume_pinch_max": 1.05,
+    "brightness_pinch_min": 0.15,
+    "brightness_pinch_max": 1.05,
+    "continuous_cooldown_sec": 0.08
+  },
+  "canvas": {
+    "width": 960,
+    "height": 540,
+    "brush_size": 5,
+    "smoothing_alpha": 0.45,
+    "dark_mode": true,
+    "save_dir": "data/drawings"
+  },
+  "modes": {
+    "default_mode": "MOUSE",
+    "order": ["MOUSE", "MEDIA", "PRESENTATION", "CANVAS"]
+  },
+  "gesture_mappings": {
+    "GLOBAL": {
+      "three_fingers": "CYCLE_MODE",
+      "safety_lock": "TOGGLE_SAFETY_LOCK"
+    },
+    "MOUSE": {
+      "index_up": "MOVE_CURSOR",
+      "thumb_index_pinch": "LEFT_CLICK_DRAG",
+      "thumb_middle_pinch": "RIGHT_CLICK",
+      "two_fingers": "SCROLL",
+      "fist": "REST"
+    },
+    "MEDIA": {
+      "open_palm": "PLAY_PAUSE",
+      "swipe_right": "NEXT_TRACK",
+      "swipe_left": "PREVIOUS_TRACK",
+      "thumb_index_pinch": "SET_VOLUME",
+      "thumb_index_slider": "SET_VOLUME",
+      "fist": "MUTE_UNMUTE",
+      "index_pinky_up": "SET_BRIGHTNESS"
+    },
+    "PRESENTATION": {
+      "swipe_right": "NEXT_SLIDE",
+      "swipe_left": "PREVIOUS_SLIDE",
+      "open_palm": "START_SLIDESHOW",
+      "fist": "EXIT_SLIDESHOW"
+    },
+    "CANVAS": {
+      "index_up": "DRAW",
+      "two_fingers": "HOVER",
+      "thumb_index_pinch": "CYCLE_COLOR",
+      "thumb_middle_pinch": "UNDO_STROKE",
+      "open_palm": "CLEAR_CANVAS",
+      "thumb_up": "SAVE_CANVAS",
+      "fist": "REST"
+    }
+  },
+  "logging": {
+    "db_path": "data/logs.db"
+  },
+  "ui": {
+    "window_title": "AI Gesture Controlled Environment",
+    "preview_width": 640,
+    "preview_height": 480
+  }
+}
