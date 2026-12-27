@@ -51,7 +51,7 @@ def train_model_with_report(
         n_estimators=150,
         max_depth=None,
         random_state=42,
-        n_jobs=-1,
+        n_jobs=1,
     )
     clf.fit(X_train, y_train)
 

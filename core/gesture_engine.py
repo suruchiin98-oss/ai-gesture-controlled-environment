@@ -44,7 +44,11 @@ class GestureEngine:
         """Load or reload the trained RandomForest model from disk if present."""
         if self.model_path.exists():
             try:
-                self._model = joblib.load(self.model_path)
+                model = joblib.load(self.model_path)
+                # Force single-thread inference to avoid joblib/loky overhead in frozen apps.
+                if hasattr(model, "n_jobs"):
+                    model.n_jobs = 1
+                self._model = model
                 return True
             except Exception:
                 self._model = None

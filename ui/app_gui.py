@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import csv
+import queue
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import cv2
 import customtkinter as ctk
+import numpy as np
 import pandas as pd
 import pyautogui
 from PIL import Image
@@ -161,6 +164,10 @@ class GestureControlApp(ctk.CTk):
         # Runtime state
         self._running = False
         self._after_id: Optional[str] = None
+        self._worker_thread: Optional[threading.Thread] = None
+        self._frame_lock = threading.Lock()
+        self._latest_annotated_frame: Optional[np.ndarray] = None
+        self._ui_queue: queue.Queue = queue.Queue()
         self._preview_image: Optional[ctk.CTkImage] = None
         self._canvas_image: Optional[ctk.CTkImage] = None
         self._popout_image: Optional[ctk.CTkImage] = None
@@ -790,6 +797,14 @@ class GestureControlApp(ctk.CTk):
 
         self._running = True
         self._prev_time = time.perf_counter()
+        with self._frame_lock:
+            self._latest_annotated_frame = None
+        while not self._ui_queue.empty():
+            try:
+                self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
         self.start_btn.configure(
             text="Stop Camera",
             fg_color=self.ACCENT_RED,
@@ -804,13 +819,19 @@ class GestureControlApp(ctk.CTk):
             text=f"Running on camera {self.camera_index} ({self.system_ctrl.os_name})",
             text_color=self.TEXT_SUCCESS,
         )
-        self._schedule_next_frame()
+        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker_thread.start()
+        self._schedule_ui_tick()
 
     def _stop_camera(self) -> None:
         self._running = False
         if self._after_id is not None:
             self.after_cancel(self._after_id)
             self._after_id = None
+
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+        self._worker_thread = None
 
         self.mouse_ctrl.rest()
         self.canvas_ctrl.lift_pen()
@@ -820,6 +841,9 @@ class GestureControlApp(ctk.CTk):
         if self.camera is not None:
             self.camera.release()
             self.camera = None
+
+        with self._frame_lock:
+            self._latest_annotated_frame = None
 
         self.start_btn.configure(
             text="Start Camera",
@@ -837,9 +861,9 @@ class GestureControlApp(ctk.CTk):
         )
         self._preview_image = None
 
-    def _schedule_next_frame(self) -> None:
+    def _schedule_ui_tick(self) -> None:
         if self._running:
-            self._after_id = self.after(15, self._process_frame)
+            self._after_id = self.after(25, self._ui_tick)
 
     def _required_hold_seconds(self, gesture: Optional[str]) -> float:
         """Return configured hold seconds for timed global/presentation gestures."""
@@ -857,113 +881,160 @@ class GestureControlApp(ctk.CTk):
             return float(stab_cfg.get("presentation_hold_sec", 1.5))
         return 0.0
 
-    def _process_frame(self) -> None:
-        """Grab newest webcam frame, run pipeline, execute action, render inside CTkLabel."""
-        if not self._running or self.camera is None:
-            return
+    def _worker_loop(self) -> None:
+        """Background thread: capture, MediaPipe inference, gesture logic, and actions."""
+        while self._running and self.camera is not None:
+            if self.camera.error_message:
+                self._ui_queue.put(("camera_error", self.camera.error_message))
+                break
 
-        if self.camera.error_message:
-            self.status_label.configure(text=self.camera.error_message, text_color=self.TEXT_ERROR)
-            self._stop_camera()
-            return
+            ok, frame = self.camera.read()
+            if not ok or frame is None:
+                time.sleep(0.01)
+                continue
 
-        ok, frame = self.camera.read()
-        if not ok or frame is None:
-            self._schedule_next_frame()
-            return
-
-        now = time.perf_counter()
-        dt = now - self._prev_time
-        self._prev_time = now
-        if dt > 0:
-            inst_fps = 1.0 / dt
-            self._fps = 0.85 * self._fps + 0.15 * inst_fps if self._fps > 0 else inst_fps
-
-        self._frame_counter += 1
-        if self._frame_counter % 30 == 0 and self._fps > 0:
-            self.logger.log_fps(self._fps)
-
-        hand_data = self.detector.detect(frame)
-        raw_gesture: Optional[str] = None
-        confidence = 0.0
-        features: Optional[HandFeatures] = None
-        hold_progress = 0.0
-
-        if hand_data is not None:
-            self.detector.draw_landmarks(frame, hand_data)
-            features = self.extractor.extract(hand_data)
-
-            if self._ml_capture_remaining > 0:
-                self._record_ml_sample(features)
-
-            raw_gesture, confidence = self.engine.recognize(features)
-
-            potential_action = self.mode_manager.resolve_action(raw_gesture)
-            is_continuous = potential_action in self.CONTINUOUS_ACTIONS
-            req_hold = self._required_hold_seconds(raw_gesture)
-
-            custom_cd: Optional[float] = None
-            if potential_action in ("SET_VOLUME", "SET_BRIGHTNESS"):
-                custom_cd = float(
-                    self.config.get("media", {}).get("continuous_cooldown_sec", 0.08)
+            now = time.perf_counter()
+            dt = now - self._prev_time
+            self._prev_time = now
+            if dt > 0:
+                inst_fps = 1.0 / dt
+                self._fps = (
+                    0.85 * self._fps + 0.15 * inst_fps if self._fps > 0 else inst_fps
                 )
 
-            stab = self.stabilizer.update(
-                raw_gesture,
-                required_hold_sec=req_hold,
-                is_continuous=is_continuous,
-                custom_cooldown_sec=custom_cd,
-                require_release=(potential_action in self.TOGGLE_ACTIONS),
-            )
-            hold_progress = stab.hold_progress
+            self._frame_counter += 1
+            if self._frame_counter % 30 == 0 and self._fps > 0:
+                self.logger.log_fps(self._fps)
 
-            if stab.triggered and stab.gesture is not None:
-                action = self.mode_manager.resolve_action(stab.gesture)
-                if action is not None:
-                    self._execute_action(action, stab.gesture, features)
+            hand_data = self.detector.detect(frame)
+            raw_gesture: Optional[str] = None
+            confidence = 0.0
+            features: Optional[HandFeatures] = None
+            hold_progress = 0.0
+
+            if hand_data is not None:
+                self.detector.draw_landmarks(frame, hand_data)
+                features = self.extractor.extract(hand_data)
+
+                if self._ml_capture_remaining > 0:
+                    self._record_ml_sample(features)
+
+                raw_gesture, confidence = self.engine.recognize(features)
+
+                potential_action = self.mode_manager.resolve_action(raw_gesture)
+                is_continuous = potential_action in self.CONTINUOUS_ACTIONS
+                req_hold = self._required_hold_seconds(raw_gesture)
+
+                custom_cd: Optional[float] = None
+                if potential_action in ("SET_VOLUME", "SET_BRIGHTNESS"):
+                    custom_cd = float(
+                        self.config.get("media", {}).get("continuous_cooldown_sec", 0.08)
+                    )
+
+                stab = self.stabilizer.update(
+                    raw_gesture,
+                    required_hold_sec=req_hold,
+                    is_continuous=is_continuous,
+                    custom_cooldown_sec=custom_cd,
+                    require_release=(potential_action in self.TOGGLE_ACTIONS),
+                )
+                hold_progress = stab.hold_progress
+
+                if stab.triggered and stab.gesture is not None:
+                    action = self.mode_manager.resolve_action(stab.gesture)
+                    if action is not None:
+                        self._execute_action(action, stab.gesture, features)
+                else:
+                    if potential_action != "LEFT_CLICK_DRAG":
+                        self.mouse_ctrl.release_drag()
+                    if potential_action not in ("DRAW", "HOVER"):
+                        self.canvas_ctrl.lift_pen()
             else:
-                if potential_action != "LEFT_CLICK_DRAG":
-                    self.mouse_ctrl.release_drag()
-                if potential_action not in ("DRAW", "HOVER"):
-                    self.canvas_ctrl.lift_pen()
-        else:
-            self.extractor.reset_motion_history()
-            self.stabilizer.reset()
-            self.mouse_ctrl.rest()
-            self.canvas_ctrl.lift_pen()
-            self._last_action_text = "No hand"
+                self.extractor.reset_motion_history()
+                self.stabilizer.reset()
+                self.mouse_ctrl.rest()
+                self.canvas_ctrl.lift_pen()
+                self._last_action_text = "No hand"
 
-        status_note = None
-        if not self.system_ctrl.brightness_available and self.mode_manager.current_mode == "MEDIA":
-            status_note = "Brightness unavailable on this display"
+            status_note = None
+            if (
+                not self.system_ctrl.brightness_available
+                and self.mode_manager.current_mode == "MEDIA"
+            ):
+                status_note = "Brightness unavailable on this display"
 
-        self.overlay.draw(
-            frame=frame,
-            mode=self.mode_manager.current_mode,
-            safety_locked=self.mode_manager.safety_locked,
-            gesture=raw_gesture,
-            confidence=confidence,
-            action_text=self._last_action_text,
-            fps=self._fps,
-            hold_progress=hold_progress,
-            status_note=status_note,
-        )
+            self.overlay.draw(
+                frame=frame,
+                mode=self.mode_manager.current_mode,
+                safety_locked=self.mode_manager.safety_locked,
+                gesture=raw_gesture,
+                confidence=confidence,
+                action_text=self._last_action_text,
+                fps=self._fps,
+                hold_progress=hold_progress,
+                status_note=status_note,
+            )
 
-        # Render inside CustomTkinter label (never cv2.imshow).
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(rgb)
-        ctk_img = ctk.CTkImage(
-            light_image=pil_img,
-            dark_image=pil_img,
-            size=(self.preview_width, self.preview_height),
-        )
-        self._preview_image = ctk_img
-        self.preview_label.configure(image=ctk_img, text="")
+            with self._frame_lock:
+                self._latest_annotated_frame = frame
 
-        if self.tabview.get() == "Air Canvas" or self._popout_win is not None:
-            self._refresh_canvas_display(pip_frame=frame)
+            time.sleep(0.002)
 
-        self._schedule_next_frame()
+    def _ui_tick(self) -> None:
+        """Main-thread UI updater: drains worker events and renders latest preview."""
+        if not self._running:
+            return
+
+        while True:
+            try:
+                event, payload = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if event == "camera_error":
+                self.status_label.configure(text=str(payload), text_color=self.TEXT_ERROR)
+                self._stop_camera()
+                return
+            if event == "mode_changed":
+                self.mode_selector.set(payload)
+                if payload == "CANVAS":
+                    self.tabview.set("Air Canvas")
+                elif self.tabview.get() == "Air Canvas":
+                    self.tabview.set("Live Control")
+            elif event == "status":
+                msg, color = payload
+                self.status_label.configure(text=msg, text_color=color)
+            elif event == "canvas_status":
+                msg, color = payload
+                self.canvas_status_label.configure(text=msg, text_color=color)
+            elif event == "brightness_disabled":
+                self.var_brightness_enabled.set(False)
+                self.brightness_switch.configure(state="disabled")
+                self.status_label.configure(text=str(payload), text_color=self.TEXT_WARN)
+            elif event == "ml_refresh":
+                self._refresh_ml_status()
+
+        frame = None
+        with self._frame_lock:
+            if self._latest_annotated_frame is not None:
+                frame = self._latest_annotated_frame
+                self._latest_annotated_frame = None
+
+        if frame is not None:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(rgb)
+            ctk_img = ctk.CTkImage(
+                light_image=pil_img,
+                dark_image=pil_img,
+                size=(self.preview_width, self.preview_height),
+            )
+            self._preview_image = ctk_img
+            self.preview_label.configure(image=ctk_img, text="")
+
+            if self.tabview.get() == "Air Canvas" or self._popout_win is not None:
+                self._refresh_canvas_display(pip_frame=frame)
+
+        self._schedule_ui_tick()
 
     def _execute_action(self, action: str, gesture: str, features: HandFeatures) -> None:
         """Dispatch a stabilized gesture action to the matching controller."""
@@ -980,11 +1051,7 @@ class GestureControlApp(ctk.CTk):
                 new_mode = self.mode_manager.cycle_mode()
                 self.mouse_ctrl.rest()
                 self.canvas_ctrl.lift_pen()
-                self.mode_selector.set(new_mode)
-                if new_mode == "CANVAS":
-                    self.tabview.set("Air Canvas")
-                elif self.tabview.get() == "Air Canvas":
-                    self.tabview.set("Live Control")
+                self._ui_queue.put(("mode_changed", new_mode))
                 self._last_action_text = f"Mode -> {new_mode}"
                 self.logger.log_action(new_mode, gesture, action)
                 return
@@ -1039,22 +1106,22 @@ class GestureControlApp(ctk.CTk):
                 if not self.var_brightness_enabled.get() or not self.system_ctrl.brightness_available:
                     self._last_action_text = "Brightness Disabled"
                     if not self.system_ctrl.brightness_available:
-                        self.var_brightness_enabled.set(False)
-                        self.brightness_switch.configure(state="disabled")
-                        self.status_label.configure(
-                            text=self.system_ctrl.brightness_status_message,
-                            text_color=self.TEXT_WARN,
+                        self._ui_queue.put(
+                            (
+                                "brightness_disabled",
+                                self.system_ctrl.brightness_status_message,
+                            )
                         )
                     return
                 level = self.system_ctrl.set_brightness_from_pinch(
                     features.pinch_thumb_index
                 )
                 if level is None and not self.system_ctrl.brightness_available:
-                    self.var_brightness_enabled.set(False)
-                    self.brightness_switch.configure(state="disabled")
-                    self.status_label.configure(
-                        text=self.system_ctrl.brightness_status_message,
-                        text_color=self.TEXT_WARN,
+                    self._ui_queue.put(
+                        (
+                            "brightness_disabled",
+                            self.system_ctrl.brightness_status_message,
+                        )
                     )
                     self._last_action_text = "Brightness Unsupported"
                 else:
@@ -1103,9 +1170,11 @@ class GestureControlApp(ctk.CTk):
             elif action == "SAVE_CANVAS" and self.var_canvas_enabled.get():
                 saved = self.canvas_ctrl.save_png(self.data_dir)
                 self._last_action_text = f"Saved {saved.name}"
-                self.canvas_status_label.configure(
-                    text=f"Saved whiteboard snapshot to {saved}",
-                    text_color=self.TEXT_SUCCESS,
+                self._ui_queue.put(
+                    (
+                        "canvas_status",
+                        (f"Saved whiteboard snapshot to {saved}", self.TEXT_SUCCESS),
+                    )
                 )
                 self.logger.log_action(mode, gesture, action)
 
@@ -1114,9 +1183,14 @@ class GestureControlApp(ctk.CTk):
             if not self.mode_manager.safety_locked:
                 self.mode_manager.toggle_safety_lock()
             self._last_action_text = "FailSafe Triggered (LOCKED)"
-            self.status_label.configure(
-                text="PyAutoGUI FailSafe triggered at screen corner — Safety Lock ON.",
-                text_color=self.TEXT_WARN,
+            self._ui_queue.put(
+                (
+                    "status",
+                    (
+                        "PyAutoGUI FailSafe triggered at screen corner — Safety Lock ON.",
+                        self.TEXT_WARN,
+                    ),
+                )
             )
 
     def _log_continuous(self, mode: str, gesture: str, action: str) -> None:
@@ -1284,7 +1358,7 @@ class GestureControlApp(ctk.CTk):
             csv.writer(file).writerow(row)
         self._ml_capture_remaining -= 1
         if self._ml_capture_remaining == 0:
-            self._refresh_ml_status()
+            self._ui_queue.put(("ml_refresh", None))
 
     def _refresh_ml_status(self) -> None:
         model_state = "Model loaded" if self.engine.has_ml_model else "Model not trained"

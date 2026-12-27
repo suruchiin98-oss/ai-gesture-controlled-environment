@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 from pathlib import Path
 from typing import Any, Dict
 
@@ -22,6 +23,7 @@ def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
 
 def main() -> int:
     """Launch the CustomTkinter desktop application."""
+    multiprocessing.freeze_support()
     config = load_config()
     app = GestureControlApp(config=config, base_dir=BASE_DIR, data_dir=DATA_DIR)
     app.mainloop()
